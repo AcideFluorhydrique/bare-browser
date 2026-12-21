@@ -1,0 +1,327 @@
+name: F-Droid reports for Bare's Chromium
+
+# Makes the two per-version lists the F-Droid build reads (fdroid/build.sh,
+# through chromium-fdroid's build): prune-list.txt (flagged files the build
+# never reads, deleted in prebuild) and cipd-pins.json (the CIPD packages the
+# build replaces from Maven), for the Chromium version BUILDING.md pins, and
+# commits them to fdroid/reports/<version>/ on the fdroid branch.
+#
+# Same steps as chromium-fdroid's scan.yml and sync-trim.yml, with that
+# repository's scripts used read-only at the commit the recipe pins, but on
+# Bare's tree (Chromium plus patches/*.patch and fdroid/patches/*.patch) and
+# Bare's build graph (fdroid/build.sh args, arm64 and arm).
+#
+# Runs on a push to this branch (fdroid-reports) or by hand.
+
+on:
+  push:
+    branches: [fdroid-reports]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Branch that holds Bare's F-Droid build and gets the reports.
+  TARGET: fdroid
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af > /dev/null || true
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          path: bare
+
+      - name: Chromium version and chromium-fdroid commit
+        run: |
+          v=$(grep -oP '^- Chromium version: `\K[0-9.]+(?=`)' bare/BUILDING.md)
+          c=$(grep -oP 'ChromiumFdroid@\K[0-9a-f]{40}' bare/fdroid/metadata/org.barebrowser.yml | head -1)
+          [ -n "$v" ] && [ -n "$c" ] || { echo "version '$v' or chromium-fdroid commit '$c' not found"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "CFD_COMMIT=$c" >> "$GITHUB_ENV"
+          echo "Chromium $v, chromium-fdroid $c"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: AcideFluorhydrique/chromium-fdroid
+          ref: ${{ env.CFD_COMMIT }}
+          path: ci
+          sparse-checkout: |
+            .github/scripts
+            fdroid
+
+      - name: Get depot_tools
+        run: |
+          git clone -q --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$GITHUB_WORKSPACE/depot_tools"
+          echo "$GITHUB_WORKSPACE/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Fetch chromium/src at tag
+        run: |
+          git init -q src
+          cd src
+          git remote add origin https://chromium.googlesource.com/chromium/src.git
+          for i in 1 2 3 4; do git fetch -q --depth 1 origin "refs/tags/$VERSION" && break; echo "fetch failed, retry in $((i * 60)) s ($i/4)"; sleep $((i * 60)); done
+          git checkout -q FETCH_HEAD
+
+      - name: gclient sync
+        run: |
+          cat > .gclient <<'GCLIENT'
+          solutions = [{
+            "name": "src",
+            "url": "https://chromium.googlesource.com/chromium/src.git",
+            "managed": False,
+            "custom_deps": {},
+            "custom_vars": {},
+          }]
+          target_os = ["android"]
+          GCLIENT
+          gclient sync --no-history -j 8
+          du -sh src
+
+      - name: Bare's patches and uBlock Origin
+        run: |
+          git -C src apply "$GITHUB_WORKSPACE"/bare/patches/*.patch
+          git -C src apply "$GITHUB_WORKSPACE"/bare/fdroid/patches/*.patch
+          (cd bare && sha256sum -c third_party/ublock_origin/uBlockOrigin-*.crx.sha256)
+          mkdir -p src/chrome/browser/resources/bare
+          cp bare/third_party/ublock_origin/uBlockOrigin-*.crx src/chrome/browser/resources/bare/ublock_origin.crx
+
+      - name: Install build deps
+        run: sudo src/build/install-build-deps.sh --android --no-prompt --no-chromeos-fonts --no-syms --no-arm --no-nacl
+
+      - name: Build graph inputs (Bare's args, arm64 and arm)
+        run: |
+          : > build-inputs.txt
+          for cpu in arm64 arm; do
+            mkdir -p "src/out/$cpu"
+            {
+              echo 'target_os = "android"'
+              echo "target_cpu = \"$cpu\""
+              echo 'is_debug = false'
+              echo 'is_component_build = false'
+              echo 'symbol_level = 0'
+              echo 'treat_warnings_as_errors = false'
+              echo 'android_static_analysis = "off"'
+              echo 'use_siso = false'
+              bare/fdroid/build.sh args "$cpu"
+            } > "src/out/$cpu/args.gn"
+            cat "src/out/$cpu/args.gn"
+            (cd src && buildtools/linux64/gn gen "out/$cpu")
+            # Paths are relative to out/<cpu>, which is two levels down either way.
+            src/third_party/ninja/ninja -C "src/out/$cpu" -t inputs chrome_public_apk >> build-inputs.txt
+          done
+          sort -u -o build-inputs.txt build-inputs.txt
+          wc -l build-inputs.txt
+          rm -rf src/out
+
+      - name: Install fdroidserver
+        run: |
+          python3 -m venv fd
+          fd/bin/pip install -q fdroidserver==2.4.5
+
+      - name: Scan
+        run: fd/bin/python -I ci/.github/scripts/fdroid_scan.py src "scan-$VERSION"
+
+      - name: Generate scandelete rules
+        run: python3 -I ci/.github/scripts/scan_rules.py "scan-$VERSION/findings.tsv" build-inputs.txt "scan-$VERSION"
+
+      - name: Prune binaries
+        run: python3 -I ci/fdroid/prune_binaries.py src "scan-$VERSION/prune-list.txt"
+
+      - name: Scan again after pruning
+        run: fd/bin/python -I ci/.github/scripts/fdroid_scan.py src "scan-$VERSION/after-rules" --ignore ci/fdroid/scanignore.txt
+
+      - name: Collect
+        run: |
+          mkdir out
+          cp "scan-$VERSION/prune-list.txt" out/
+          cp "scan-$VERSION/summary.md" out/fdroid-scan.md
+          cp "scan-$VERSION/after-rules/summary.md" out/fdroid-scan-after-rules.md
+          cp "scan-$VERSION/build-graph.md" out/build-graph.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scan
+          path: out/
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: fdroid-scan-full
+          path: scan-${{ env.VERSION }}/
+          retention-days: 30
+
+  sync-trim:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af > /dev/null || true
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          path: bare
+
+      - name: Chromium version and chromium-fdroid commit
+        run: |
+          v=$(grep -oP '^- Chromium version: `\K[0-9.]+(?=`)' bare/BUILDING.md)
+          c=$(grep -oP 'ChromiumFdroid@\K[0-9a-f]{40}' bare/fdroid/metadata/org.barebrowser.yml | head -1)
+          [ -n "$v" ] && [ -n "$c" ] || { echo "version '$v' or chromium-fdroid commit '$c' not found"; exit 1; }
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+          echo "CFD_COMMIT=$c" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: AcideFluorhydrique/chromium-fdroid
+          ref: ${{ env.CFD_COMMIT }}
+          path: ci
+          sparse-checkout: |
+            .github/scripts
+            fdroid
+
+      - name: Get depot_tools
+        run: |
+          git clone -q --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$GITHUB_WORKSPACE/depot_tools"
+          echo "$GITHUB_WORKSPACE/depot_tools" >> "$GITHUB_PATH"
+
+      - name: Fetch chromium/src at tag
+        run: |
+          git init -q src
+          cd src
+          git remote add origin https://chromium.googlesource.com/chromium/src.git
+          for i in 1 2 3 4; do git fetch -q --depth 1 origin "refs/tags/$VERSION" && break; echo "fetch failed, retry in $((i * 60)) s ($i/4)"; sleep $((i * 60)); done
+          git checkout -q FETCH_HEAD
+
+      - name: gclient sync without dev-only DEPS
+        run: |
+          python3 -I ci/fdroid/skip_deps.py src/DEPS ci/fdroid/skip-deps.txt
+          cat > .gclient <<'GCLIENT'
+          solutions = [{
+            "name": "src",
+            "url": "https://chromium.googlesource.com/chromium/src.git",
+            "managed": False,
+            "custom_deps": {},
+            "custom_vars": {},
+          }]
+          target_os = ["android"]
+          GCLIENT
+          gclient sync --no-history -j 8
+          mkdir -p src/third_party/cpython3/host/bin
+          ln -sfn "$(command -v python3)" src/third_party/cpython3/host/bin/python3
+          du -sh src
+
+      - name: Bare's patches and uBlock Origin
+        run: |
+          git -C src apply "$GITHUB_WORKSPACE"/bare/patches/*.patch
+          git -C src apply "$GITHUB_WORKSPACE"/bare/fdroid/patches/*.patch
+          mkdir -p src/chrome/browser/resources/bare
+          cp bare/third_party/ublock_origin/uBlockOrigin-*.crx src/chrome/browser/resources/bare/ublock_origin.crx
+
+      - name: Install build deps
+        run: sudo src/build/install-build-deps.sh --android --no-prompt --no-chromeos-fonts --no-syms --no-arm --no-nacl
+
+      - name: Check the build graph (Bare's args, arm64 and arm)
+        run: |
+          ok=1
+          {
+            echo "## Sync without dev-only DEPS, Bare on Chromium $VERSION"
+            echo
+            echo "Skipped $(grep -vc '^#' ci/fdroid/skip-deps.txt) DEPS entries (chromium-fdroid's fdroid/skip-deps.txt)."
+            echo
+            echo "- synced src size: $(du -sh src | cut -f1)"
+          } > sync-trim.md
+          for cpu in arm64 arm; do
+            mkdir -p "src/out/$cpu"
+            {
+              echo 'target_os = "android"'
+              echo "target_cpu = \"$cpu\""
+              echo 'is_debug = false'
+              echo 'is_component_build = false'
+              echo 'symbol_level = 0'
+              echo 'treat_warnings_as_errors = false'
+              echo 'android_static_analysis = "off"'
+              echo 'use_siso = false'
+              bare/fdroid/build.sh args "$cpu"
+            } > "src/out/$cpu/args.gn"
+            gen=ok
+            (cd src && buildtools/linux64/gn gen "out/$cpu") > "gn-$cpu.log" 2>&1 || gen=FAILED
+            cat "gn-$cpu.log"
+            dry=skipped n=-
+            if [ "$gen" = ok ]; then
+              src/third_party/ninja/ninja -C "src/out/$cpu" -t inputs chrome_public_apk > "inputs-$cpu.txt"
+              missing=$(cd "src/out/$cpu" && while read -r f; do case "$f" in ../../*) [ -e "$f" ] || echo "${f#../../}";; esac; done < "../../../inputs-$cpu.txt")
+              n=$(printf '%s' "$missing" | grep -c . || true)
+              dry=ok
+              src/third_party/ninja/ninja -C "src/out/$cpu" -n chrome_public_apk > /dev/null 2> "ninja-n-$cpu.log" || dry=FAILED
+            fi
+            {
+              echo "- $cpu: gn gen $gen, missing build inputs $n, ninja -n $dry"
+              if [ "$gen" != ok ]; then echo; echo '```'; tail -20 "gn-$cpu.log"; echo '```'; fi
+              if [ "$n" != - ] && [ "$n" -gt 0 ]; then echo; echo '```'; printf '%s\n' "$missing" | head -50; echo '```'; fi
+              if [ "$dry" = FAILED ]; then echo; echo '```'; head -20 "ninja-n-$cpu.log"; echo '```'; fi
+            } >> sync-trim.md
+            [ "$gen" = ok ] && [ "$dry" = ok ] || ok=0
+          done
+          cat sync-trim.md >> "$GITHUB_STEP_SUMMARY"
+          [ "$ok" = 1 ]
+
+      # chromium-fdroid's build rebuilds these CIPD packages from Maven: record what they hold
+      - name: Record the CIPD packages the build replaces
+        run: python3 -I ci/.github/scripts/record_cipd.py src cipd-pins.json
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out
+          [ -f sync-trim.md ] && cp sync-trim.md out/
+          [ -f cipd-pins.json ] && cp cipd-pins.json out/ || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sync-trim
+          path: out/
+          retention-days: 30
+
+  commit:
+    needs: [scan, sync-trim]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          path: bare
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: art
+
+      - name: Commit fdroid/reports/<version>/ to the fdroid branch
+        run: |
+          v=$(grep -oP '^- Chromium version: `\K[0-9.]+(?=`)' bare/BUILDING.md)
+          d="bare/fdroid/reports/$v"
+          mkdir -p "$d"
+          cp art/scan/* art/sync-trim/* "$d/"
+          ls -la "$d"
+          cd bare
+          git config user.name "AcideFluorhydrique"
+          git config user.email "139669368+AcideFluorhydrique@users.noreply.github.com"
+          git add fdroid/reports
+          git commit -q -m "fdroid: reports for Chromium $v (prune list, CIPD pins)" || { echo "no change"; exit 0; }
+          for i in 1 2 3; do git pull -q --rebase && git push -q && break; sleep 10; done
