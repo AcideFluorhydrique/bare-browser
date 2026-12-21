@@ -1,0 +1,84 @@
+name: F-Droid test build of Bare (one ABI)
+
+# The relay of one ABI: each stage continues ninja where the last one stopped.
+
+on:
+  workflow_call:
+    inputs:
+      cpu:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      cfd_commit:
+        type: string
+        required: true
+      bare_commit:
+        type: string
+        required: true
+
+jobs:
+  stage1:
+    uses: ./.github/workflows/fdroid-build-stage.yml
+    with:
+      stage: 1
+      cpu: ${{ inputs.cpu }}
+      version: ${{ inputs.version }}
+      cfd_commit: ${{ inputs.cfd_commit }}
+      bare_commit: ${{ inputs.bare_commit }}
+
+  stage2:
+    needs: stage1
+    if: needs.stage1.outputs.done == 'false'
+    uses: ./.github/workflows/fdroid-build-stage.yml
+    with:
+      stage: 2
+      cpu: ${{ inputs.cpu }}
+      version: ${{ inputs.version }}
+      cfd_commit: ${{ inputs.cfd_commit }}
+      bare_commit: ${{ inputs.bare_commit }}
+
+  stage3:
+    needs: stage2
+    if: needs.stage2.outputs.done == 'false'
+    uses: ./.github/workflows/fdroid-build-stage.yml
+    with:
+      stage: 3
+      cpu: ${{ inputs.cpu }}
+      version: ${{ inputs.version }}
+      cfd_commit: ${{ inputs.cfd_commit }}
+      bare_commit: ${{ inputs.bare_commit }}
+
+  stage4:
+    needs: stage3
+    if: needs.stage3.outputs.done == 'false'
+    uses: ./.github/workflows/fdroid-build-stage.yml
+    with:
+      stage: 4
+      cpu: ${{ inputs.cpu }}
+      version: ${{ inputs.version }}
+      cfd_commit: ${{ inputs.cfd_commit }}
+      bare_commit: ${{ inputs.bare_commit }}
+
+  stage5:
+    needs: stage4
+    if: needs.stage4.outputs.done == 'false'
+    uses: ./.github/workflows/fdroid-build-stage.yml
+    with:
+      stage: 5
+      cpu: ${{ inputs.cpu }}
+      version: ${{ inputs.version }}
+      cfd_commit: ${{ inputs.cfd_commit }}
+      bare_commit: ${{ inputs.bare_commit }}
+
+  stage6:
+    needs: stage5
+    if: needs.stage5.outputs.done == 'false'
+    uses: ./.github/workflows/fdroid-build-stage.yml
+    with:
+      stage: 6
+      cpu: ${{ inputs.cpu }}
+      version: ${{ inputs.version }}
+      cfd_commit: ${{ inputs.cfd_commit }}
+      bare_commit: ${{ inputs.bare_commit }}

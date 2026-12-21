@@ -1,0 +1,147 @@
+name: F-Droid test build of Bare
+
+# Builds Bare the way fdroiddata's recipe would (fdroid/metadata/
+# org.barebrowser.yml on the fdroid branch): debian:trixie, the recipe's
+# sudo: commands, then fdroid/build.sh prebuild, the scanner and build, with
+# chromium-fdroid's scripts read-only at the commit the recipe pins.
+#
+# The toolchain (clang, Rust, GN/Ninja/Node) and the prebuilt tools
+# (gperf, esbuild, tsc, rollup's wasm, Go) are built from source first, in
+# parallel jobs, for Bare's Chromium version, the same scripts fdroid/build.sh
+# would run. GitHub's jobs stop after 6 hours, so each ABI's build is relayed
+# over up to six jobs (fdroid-build-chain.yml, fdroid-build-stage.yml).
+#
+# Runs when one of these workflow files changes on this branch, or by hand.
+
+on:
+  push:
+    branches: [fdroid-reports]
+    paths:
+      - .github/workflows/fdroid-build.yml
+      - .github/workflows/fdroid-build-chain.yml
+      - .github/workflows/fdroid-build-stage.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TARGET: fdroid
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      cfd_commit: ${{ steps.v.outputs.cfd_commit }}
+      bare_commit: ${{ steps.v.outputs.bare_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET }}
+          path: bare
+      - id: v
+        run: |
+          v=$(grep -oP '^- Chromium version: `\K[0-9.]+(?=`)' bare/BUILDING.md)
+          c=$(grep -oP 'ChromiumFdroid@\K[0-9a-f]{40}' bare/fdroid/metadata/org.barebrowser.yml | head -1)
+          [ -n "$v" ] && [ -n "$c" ] || { echo "version '$v' or chromium-fdroid commit '$c' not found"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "cfd_commit=$c" >> "$GITHUB_OUTPUT"
+          echo "bare_commit=$(git -C bare rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Bare $(git -C bare rev-parse --short HEAD), Chromium $v, chromium-fdroid $c"
+
+  toolchain:
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [clang-hostsys, rust-rustup, tools]
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af > /dev/null || true
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          repository: AcideFluorhydrique/chromium-fdroid
+          ref: ${{ needs.meta.outputs.cfd_commit }}
+          path: ci
+          sparse-checkout: .github/scripts
+
+      - name: Fetch chromium/src at tag
+        run: |
+          git init -q src
+          cd src
+          git remote add origin https://chromium.googlesource.com/chromium/src.git
+          for i in 1 2 3 4; do git fetch -q --depth 1 origin "refs/tags/$VERSION" && break; echo "fetch failed, retry in $((i * 60)) s ($i/4)"; sleep $((i * 60)); done
+          git checkout -q FETCH_HEAD
+
+      - name: Build ${{ matrix.part }} in debian:trixie
+        run: |
+          docker run --rm -e VERSION -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            debian:trixie bash ci/.github/scripts/toolchain_debian.sh "${{ matrix.part }}"
+          ls -lh pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chromium-tc-${{ matrix.part }}
+          path: pkg/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+  tools:
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [gperf, esbuild, tsc, rollup-wasm, golang]
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AcideFluorhydrique/chromium-fdroid
+          ref: ${{ needs.meta.outputs.cfd_commit }}
+          path: ci
+          sparse-checkout: .github/scripts
+
+      - name: Build ${{ matrix.tool }} in debian:trixie
+        run: |
+          docker run --rm -e VERSION -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            debian:trixie bash ci/.github/scripts/tools_from_source.sh "${{ matrix.tool }}"
+          ls -lh pkg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tool-${{ matrix.tool }}
+          path: pkg/${{ matrix.tool }}*
+          retention-days: 7
+          if-no-files-found: error
+
+  arm64:
+    needs: [meta, toolchain, tools]
+    uses: ./.github/workflows/fdroid-build-chain.yml
+    with:
+      cpu: arm64
+      version: ${{ needs.meta.outputs.version }}
+      cfd_commit: ${{ needs.meta.outputs.cfd_commit }}
+      bare_commit: ${{ needs.meta.outputs.bare_commit }}
+
+  arm:
+    needs: [meta, toolchain, tools]
+    uses: ./.github/workflows/fdroid-build-chain.yml
+    with:
+      cpu: arm
+      version: ${{ needs.meta.outputs.version }}
+      cfd_commit: ${{ needs.meta.outputs.cfd_commit }}
+      bare_commit: ${{ needs.meta.outputs.bare_commit }}

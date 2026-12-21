@@ -11,11 +11,12 @@ name: F-Droid reports for Bare's Chromium
 # Bare's tree (Chromium plus patches/*.patch and fdroid/patches/*.patch) and
 # Bare's build graph (fdroid/build.sh args, arm64 and arm).
 #
-# Runs on a push to this branch (fdroid-reports) or by hand.
+# Runs when this file changes on this branch (fdroid-reports), or by hand.
 
 on:
   push:
     branches: [fdroid-reports]
+    paths: [.github/workflows/fdroid-reports.yml]
   workflow_dispatch:
 
 permissions:
