@@ -11,7 +11,10 @@ name: F-Droid test build of Bare
 # would run. GitHub's jobs stop after 6 hours, so each ABI's build is relayed
 # over up to six jobs (fdroid-build-chain.yml, fdroid-build-stage.yml).
 #
-# Runs when one of these workflow files changes on this branch, or by hand.
+# Runs when one of these workflow files or .github/fdroid-build-trigger
+# changes on this branch, or by hand. A reuse_run=<run id> line in that file
+# takes the toolchain and tools from that earlier run of this workflow
+# (artifacts last 7 days) instead of building them again.
 
 on:
   push:
@@ -20,10 +23,12 @@ on:
       - .github/workflows/fdroid-build.yml
       - .github/workflows/fdroid-build-chain.yml
       - .github/workflows/fdroid-build-stage.yml
+      - .github/fdroid-build-trigger
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   TARGET: fdroid
@@ -35,11 +40,16 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       cfd_commit: ${{ steps.v.outputs.cfd_commit }}
       bare_commit: ${{ steps.v.outputs.bare_commit }}
+      reuse_run: ${{ steps.v.outputs.reuse_run }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TARGET }}
           path: bare
+      - uses: actions/checkout@v4
+        with:
+          path: self
+          sparse-checkout: .github
       - id: v
         run: |
           v=$(grep -oP '^- Chromium version: `\K[0-9.]+(?=`)' bare/BUILDING.md)
@@ -48,10 +58,14 @@ jobs:
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "cfd_commit=$c" >> "$GITHUB_OUTPUT"
           echo "bare_commit=$(git -C bare rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          r=$(grep -oP '^reuse_run=\K[0-9]+' self/.github/fdroid-build-trigger 2>/dev/null || true)
+          echo "reuse_run=$r" >> "$GITHUB_OUTPUT"
+          [ -z "$r" ] || echo "toolchain and tools from run $r"
           echo "Bare $(git -C bare rev-parse --short HEAD), Chromium $v, chromium-fdroid $c"
 
   toolchain:
     needs: meta
+    if: needs.meta.outputs.reuse_run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     strategy:
@@ -99,6 +113,7 @@ jobs:
 
   tools:
     needs: meta
+    if: needs.meta.outputs.reuse_run == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -130,18 +145,28 @@ jobs:
 
   arm64:
     needs: [meta, toolchain, tools]
+    if: >-
+      always() && needs.meta.result == 'success'
+      && contains(fromJSON('["success","skipped"]'), needs.toolchain.result)
+      && contains(fromJSON('["success","skipped"]'), needs.tools.result)
     uses: ./.github/workflows/fdroid-build-chain.yml
     with:
       cpu: arm64
+      reuse_run: ${{ needs.meta.outputs.reuse_run }}
       version: ${{ needs.meta.outputs.version }}
       cfd_commit: ${{ needs.meta.outputs.cfd_commit }}
       bare_commit: ${{ needs.meta.outputs.bare_commit }}
 
   arm:
     needs: [meta, toolchain, tools]
+    if: >-
+      always() && needs.meta.result == 'success'
+      && contains(fromJSON('["success","skipped"]'), needs.toolchain.result)
+      && contains(fromJSON('["success","skipped"]'), needs.tools.result)
     uses: ./.github/workflows/fdroid-build-chain.yml
     with:
       cpu: arm
+      reuse_run: ${{ needs.meta.outputs.reuse_run }}
       version: ${{ needs.meta.outputs.version }}
       cfd_commit: ${{ needs.meta.outputs.cfd_commit }}
       bare_commit: ${{ needs.meta.outputs.bare_commit }}

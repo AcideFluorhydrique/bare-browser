@@ -25,6 +25,11 @@ on:
       bare_commit:
         type: string
         required: true
+      reuse_run:
+        description: "stage 1: take toolchain and tools from this earlier run"
+        type: string
+        required: false
+        default: ""
     outputs:
       done:
         description: "true when this stage produced the APK"
@@ -65,18 +70,27 @@ jobs:
           persist-credentials: false
 
       - name: Download the toolchain this run built
-        if: inputs.stage == 1
+        if: inputs.stage == 1 && inputs.reuse_run == ''
         uses: actions/download-artifact@v4
         with:
           pattern: chromium-tc-*
           path: dl-tc
 
       - name: Download the tools this run built
-        if: inputs.stage == 1
+        if: inputs.stage == 1 && inputs.reuse_run == ''
         uses: actions/download-artifact@v4
         with:
           pattern: tool-*
           path: dl-tools
+
+      - name: Download toolchain and tools from an earlier run
+        if: inputs.stage == 1 && inputs.reuse_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ inputs.reuse_run }}
+        run: |
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -p 'chromium-tc-*' -D dl-tc
+          gh run download "$RUN" -R "$GITHUB_REPOSITORY" -p 'tool-*' -D dl-tools
 
       - name: Lay out toolchain and tools
         if: inputs.stage == 1

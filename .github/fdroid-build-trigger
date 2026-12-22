@@ -1,0 +1,3 @@
+# Changing this file starts a new F-Droid test build (fdroid-build.yml).
+# reuse_run=<run id>: toolchain and tools from that run (artifacts last 7 days).
+reuse_run=50890931777

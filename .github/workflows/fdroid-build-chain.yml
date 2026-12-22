@@ -17,12 +17,17 @@ on:
       bare_commit:
         type: string
         required: true
+      reuse_run:
+        type: string
+        required: false
+        default: ""
 
 jobs:
   stage1:
     uses: ./.github/workflows/fdroid-build-stage.yml
     with:
       stage: 1
+      reuse_run: ${{ inputs.reuse_run }}
       cpu: ${{ inputs.cpu }}
       version: ${{ inputs.version }}
       cfd_commit: ${{ inputs.cfd_commit }}
