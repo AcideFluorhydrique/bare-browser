@@ -14,7 +14,8 @@ name: F-Droid test build of Bare
 # Runs when one of these workflow files or .github/fdroid-build-trigger
 # changes on this branch, or by hand. A reuse_run=<run id> line in that file
 # takes the toolchain and tools from that earlier run of this workflow
-# (artifacts last 7 days) instead of building them again.
+# (artifacts last 7 days) instead of building them again; cpus=<list>
+# (default "arm64 arm") picks the ABIs to build.
 
 on:
   push:
@@ -41,6 +42,7 @@ jobs:
       cfd_commit: ${{ steps.v.outputs.cfd_commit }}
       bare_commit: ${{ steps.v.outputs.bare_commit }}
       reuse_run: ${{ steps.v.outputs.reuse_run }}
+      cpus: ${{ steps.v.outputs.cpus }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -61,6 +63,9 @@ jobs:
           r=$(grep -oP '^reuse_run=\K[0-9]+' self/.github/fdroid-build-trigger 2>/dev/null || true)
           echo "reuse_run=$r" >> "$GITHUB_OUTPUT"
           [ -z "$r" ] || echo "toolchain and tools from run $r"
+          c=$(grep -oP '^cpus=\K.*' self/.github/fdroid-build-trigger 2>/dev/null || true)
+          echo "cpus= ${c:-arm64 arm} " >> "$GITHUB_OUTPUT"
+          echo "ABIs: ${c:-arm64 arm}"
           echo "Bare $(git -C bare rev-parse --short HEAD), Chromium $v, chromium-fdroid $c"
 
   toolchain:
@@ -147,6 +152,7 @@ jobs:
     needs: [meta, toolchain, tools]
     if: >-
       always() && needs.meta.result == 'success'
+      && contains(needs.meta.outputs.cpus, ' arm64 ')
       && contains(fromJSON('["success","skipped"]'), needs.toolchain.result)
       && contains(fromJSON('["success","skipped"]'), needs.tools.result)
     uses: ./.github/workflows/fdroid-build-chain.yml
@@ -161,6 +167,7 @@ jobs:
     needs: [meta, toolchain, tools]
     if: >-
       always() && needs.meta.result == 'success'
+      && contains(needs.meta.outputs.cpus, ' arm ')
       && contains(fromJSON('["success","skipped"]'), needs.toolchain.result)
       && contains(fromJSON('["success","skipped"]'), needs.tools.result)
     uses: ./.github/workflows/fdroid-build-chain.yml

@@ -1,3 +1,6 @@
 # Changing this file starts a new F-Droid test build (fdroid-build.yml).
 # reuse_run=<run id>: toolchain and tools from that run (artifacts last 7 days).
+# cpus=<ABIs>: which to build (default "arm64 arm"). arm needs i386 compiler-rt
+# builtins that the toolchain does not build yet, so arm64 only for now.
 reuse_run=50890931777
+cpus=arm64
